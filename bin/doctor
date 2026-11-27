@@ -1,0 +1,322 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+check_links=false
+if [[ ${1:-} == "--links" ]]; then
+  check_links=true
+  shift
+fi
+if (($#)); then
+  echo "Usage: bin/doctor [--links]" >&2
+  exit 2
+fi
+
+repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
+failures=0
+
+pass() { printf 'PASS  %s\n' "$*"; }
+fail() { printf 'FAIL  %s\n' "$*" >&2; failures=$((failures + 1)); }
+
+if jq -e '
+  .defaultProjectTrust == "ask"
+  and .defaultProvider == "openai-codex"
+  and .defaultModel == "gpt-5.6-sol"
+  and .defaultThinkingLevel == "high"
+  and .enabledModels == ["openai-codex/gpt-5.6-sol", "openai-codex/gpt-5.6-terra", "xai/grok-4.5"]
+' "$repo_root/pi/settings.json" >/dev/null; then
+  pass "Pi settings JSON"
+else
+  fail "Pi settings JSON"
+fi
+
+if jq -e '
+  keys == ["deep", "fast", "finance", "general", "research"]
+  and .general == {"provider":"openai-codex", "model":"gpt-5.6-sol", "thinkingLevel":"high"}
+  and .fast == {"provider":"openai-codex", "model":"gpt-5.6-sol", "thinkingLevel":"medium"}
+  and .deep == {"provider":"openai-codex", "model":"gpt-5.6-sol", "thinkingLevel":"xhigh"}
+  and .research == {"provider":"xai", "model":"grok-4.5", "thinkingLevel":"high"}
+  and .finance == {"provider":"openai-codex", "model":"gpt-5.6-terra", "thinkingLevel":"high"}
+' "$repo_root/pi/presets.json" >/dev/null; then
+  pass "Pi presets JSON"
+else
+  fail "Pi presets JSON"
+fi
+
+local_pi_settings="$HOME/.pi/agent/settings.json"
+if [[ -f "$local_pi_settings" && ! -L "$local_pi_settings" ]] && jq -e --slurpfile managed "$repo_root/pi/settings.json" '
+  .theme == $managed[0].theme
+  and .defaultProjectTrust == $managed[0].defaultProjectTrust
+  and .enabledModels == $managed[0].enabledModels
+  and .packages == $managed[0].packages
+  and (.defaultProvider | type == "string")
+  and (.defaultModel | type == "string")
+  and (.defaultThinkingLevel | type == "string")
+' "$local_pi_settings" >/dev/null; then
+  pass "Pi local mutable settings"
+else
+  fail "Pi local mutable settings"
+fi
+
+if jq -e . "$repo_root/claude/settings.json" >/dev/null; then
+  pass "Claude settings JSON"
+else
+  fail "Claude settings JSON"
+fi
+
+if security_test_output=$(node --experimental-strip-types --test "$repo_root"/pi/extensions/security/*.test.ts 2>&1); then
+  pass "Pi security policy tests"
+else
+  printf '%s\n' "$security_test_output" >&2
+  fail "Pi security policy tests"
+fi
+
+if priority_test_output=$(node --experimental-strip-types --test "$repo_root"/pi/extensions/priority/*.test.ts 2>&1); then
+  pass "Pi Priority request tests"
+else
+  printf '%s\n' "$priority_test_output" >&2
+  fail "Pi Priority request tests"
+fi
+
+if skill_validation_output=$(node - "$repo_root" <<'NODE'
+const fs = require('node:fs')
+const path = require('node:path')
+
+const root = path.join(process.argv[2], 'shared', 'skills')
+const errors = []
+const names = new Set()
+const dirs = fs.readdirSync(root, { withFileTypes: true }).filter((entry) => entry.isDirectory())
+
+for (const dir of dirs) {
+  const skillFile = path.join(root, dir.name, 'SKILL.md')
+  if (!fs.existsSync(skillFile)) {
+    errors.push(`${dir.name}: missing SKILL.md`)
+    continue
+  }
+
+  const text = fs.readFileSync(skillFile, 'utf8')
+  const match = text.match(/^---\n([\s\S]*?)\n---(?:\n|$)/)
+  if (!match) {
+    errors.push(`${dir.name}: missing YAML frontmatter`)
+    continue
+  }
+
+  const field = (key) => {
+    const value = match[1].match(new RegExp(`^${key}:\\s*(.+)$`, 'm'))?.[1]?.trim() ?? ''
+    const quoteWrapped = value.length >= 2 && value[0] === value.at(-1)
+      && (value[0] === '"' || value.charCodeAt(0) === 39)
+    return quoteWrapped ? value.slice(1, -1) : value
+  }
+  const name = field('name')
+  const description = field('description')
+
+  if (name !== dir.name) errors.push(`${dir.name}: name must match directory (found ${name || 'empty'})`)
+  if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name) || name.length > 64) {
+    errors.push(`${dir.name}: invalid skill name`)
+  }
+  if (!description || description.length > 1024) errors.push(`${dir.name}: invalid description`)
+  if (names.has(name)) errors.push(`${dir.name}: duplicate skill name ${name}`)
+  names.add(name)
+}
+
+if (errors.length) {
+  console.error(errors.join('\n'))
+  process.exit(1)
+}
+process.stdout.write(String(dirs.length))
+NODE
+); then
+  pass "Shared skill metadata ($skill_validation_output skills)"
+else
+  fail "Shared skill metadata"
+fi
+
+for prompt in "$repo_root"/pi/prompts/*.md; do
+  if [[ -s "$prompt" ]] && [[ $(head -n 1 "$prompt") == '---' ]] && grep -q '^description:' "$prompt"; then
+    pass "Prompt $(basename "$prompt")"
+  else
+    fail "Prompt $(basename "$prompt")"
+  fi
+done
+
+pi_rpc_input='{"id":"state","type":"get_state"}
+{"id":"commands","type":"get_commands"}'
+if pi_rpc_output=$(printf '%s\n' "$pi_rpc_input" | pi --mode rpc --no-session --offline); then
+  enabled_models=$(jq -c '.enabledModels' "$repo_root/pi/settings.json")
+  if jq -e --argjson enabled "$enabled_models" '
+    select(.id == "state")
+    | (.data.model.provider + "/" + .data.model.id) as $active
+    | .data.thinkingLevel as $thinking
+    | .success
+      and ($enabled | index($active) != null)
+      and (["off", "minimal", "low", "medium", "high", "xhigh", "max"] | index($thinking) != null)
+  ' <<<"$pi_rpc_output" >/dev/null; then
+    pass "Pi runtime model"
+  else
+    fail "Pi runtime model"
+  fi
+  skill_commands=$(find "$repo_root/shared/skills" -mindepth 2 -maxdepth 2 -name SKILL.md -print \
+    | while IFS= read -r skill_file; do printf 'skill:%s\n' "$(basename "$(dirname "$skill_file")")"; done \
+    | sort \
+    | jq -R -s 'split("\n") | map(select(length > 0))')
+  if jq -s -e --argjson skills "$skill_commands" '
+    [ .[] | select(.id == "commands") | .data.commands[].name ] as $loaded
+    | (["finish", "handoff", "preset", "priority", "review", "security-allow-write-root", "security-revoke-write-root", "security-status"] + $skills)
+    | all(. as $name | $loaded | index($name) != null)
+  ' <<<"$pi_rpc_output" >/dev/null; then
+    pass "Pi prompts and skills discovery"
+  else
+    fail "Pi prompts and skills discovery"
+  fi
+else
+  fail "Pi RPC startup"
+fi
+
+if HERDR_CONFIG_PATH="$repo_root/herdr/config.toml" herdr config check >/dev/null; then
+  pass "Herdr config"
+else
+  fail "Herdr config"
+fi
+
+if [[ $(cat "$repo_root/firstmate/config/backend") == "tmux" ]] \
+  && [[ $(cat "$repo_root/firstmate/config/crew-harness") == "pi" ]] \
+  && jq -e '
+    .rules == []
+    and .default == {
+      "harness": "pi",
+      "model": "xai/grok-4.6",
+      "effort": "high"
+    }
+  ' "$repo_root/firstmate/config/crew-dispatch.json" >/dev/null; then
+  pass "Firstmate managed config"
+else
+  fail "Firstmate managed config"
+fi
+
+firstmate_root="$HOME/.local/share/firstmate"
+firstmate_remote=$(git -C "$firstmate_root" remote get-url origin 2>/dev/null || true)
+case "$firstmate_remote" in
+  https://github.com/kunchenguid/firstmate|https://github.com/kunchenguid/firstmate.git|git@github.com:kunchenguid/firstmate.git)
+    pass "Firstmate official checkout"
+    ;;
+  *)
+    fail "Firstmate official checkout"
+    ;;
+esac
+
+if tmux -V >/dev/null 2>&1; then
+  pass "Firstmate tmux backend"
+else
+  fail "Firstmate tmux backend"
+fi
+
+if pi --list-models xai 2>/dev/null | awk '$1 == "xai" && $2 == "grok-4.6" { found=1 } END { exit !found }'; then
+  pass "Firstmate Pi model xai/grok-4.6"
+else
+  fail "Firstmate Pi model xai/grok-4.6"
+fi
+
+if [[ -x "$firstmate_root/bin/fm-bootstrap.sh" ]]; then
+  if firstmate_bootstrap_output=$(FM_HOME="$firstmate_root" FM_BACKEND=tmux \
+    FM_BOOTSTRAP_DETECT_ONLY=1 FM_BOOTSTRAP_NETWORK=skip \
+    "$firstmate_root/bin/fm-bootstrap.sh" 2>&1); then
+    if grep -Eq '^(MISSING|MISSING_MANUAL|NEEDS_GH_AUTH|BACKEND_INVALID|STARTUP_MEMORY_BUDGET|CREW_DISPATCH|TANGLE):' \
+      <<<"$firstmate_bootstrap_output"; then
+      printf '%s\n' "$firstmate_bootstrap_output" >&2
+      fail "Firstmate bootstrap"
+    else
+      pass "Firstmate bootstrap"
+    fi
+  else
+    printf '%s\n' "$firstmate_bootstrap_output" >&2
+    fail "Firstmate bootstrap"
+  fi
+else
+  fail "Firstmate bootstrap"
+fi
+
+for script in "$repo_root/bin/install" "$repo_root/bin/doctor" "$repo_root/claude/statusline-command.sh" "$repo_root/firstmate/launch.sh"; do
+  if bash -n "$script"; then
+    pass "Shell syntax ${script#"$repo_root"/}"
+  else
+    fail "Shell syntax ${script#"$repo_root"/}"
+  fi
+done
+
+forbidden=$(git -C "$repo_root" ls-files | grep -E '(^|/)(auth\.json|credentials\.json|\.credentials\.json|history\.jsonl|[^/]+\.sqlite(-shm|-wal)?|\.env(\..*)?)$' || true)
+if [[ -z "$forbidden" ]]; then
+  pass "No forbidden runtime files tracked"
+else
+  printf '%s\n' "$forbidden" >&2
+  fail "Forbidden runtime files tracked"
+fi
+
+if rg -n -i '(sk-[a-z0-9_-]{12,}|bearer[[:space:]]+[a-z0-9._-]{12,}|BEGIN [A-Z ]*PRIVATE KEY|"(access|refresh|token|key)"[[:space:]]*:[[:space:]]*"[^$][^"]{8,}")' \
+  "$repo_root" -g '!.git/**' >/dev/null; then
+  fail "Potential credential value detected"
+else
+  pass "Credential value scan"
+fi
+
+machine_home_pattern='/Users''/[^$< /]+|/home''/[^$< /]+'
+if rg -n "($machine_home_pattern)" "$repo_root" -g '!.git/**' >/dev/null; then
+  fail "Machine-specific home path detected"
+else
+  pass "Portable home paths"
+fi
+
+if git -C "$repo_root" diff --check; then
+  pass "Git whitespace check"
+else
+  fail "Git whitespace check"
+fi
+
+check_link() {
+  local source=$1
+  local destination=$2
+  if [[ -L "$destination" ]] && [[ $(readlink "$destination") == "$source" ]]; then
+    pass "Link $destination"
+  else
+    fail "Link $destination"
+  fi
+}
+
+if [[ "$check_links" == true ]]; then
+  check_link "$repo_root/claude/CLAUDE.md" "$HOME/.claude/CLAUDE.md"
+  check_link "$repo_root/claude/settings.json" "$HOME/.claude/settings.json"
+  check_link "$repo_root/claude/statusline-command.sh" "$HOME/.claude/statusline-command.sh"
+  check_link "$repo_root/claude/rules" "$HOME/.claude/rules"
+  check_link "$repo_root/claude/agents" "$HOME/.claude/agents"
+  check_link "$repo_root/claude/commands" "$HOME/.claude/commands"
+
+  check_link "$repo_root/pi/AGENTS.md" "$HOME/.pi/agent/AGENTS.md"
+  check_link "$repo_root/pi/presets.json" "$HOME/.pi/agent/presets.json"
+  check_link "$repo_root/pi/prompts" "$HOME/.pi/agent/prompts"
+  check_link "$repo_root/pi/extensions/security" "$HOME/.pi/agent/extensions/security"
+  check_link "$repo_root/pi/extensions/preset" "$HOME/.pi/agent/extensions/preset"
+  check_link "$repo_root/pi/extensions/priority" "$HOME/.pi/agent/extensions/priority"
+
+  check_link "$repo_root/codex/AGENTS.md" "$HOME/.codex/AGENTS.md"
+  check_link "$repo_root/codex/agents" "$HOME/.codex/agents"
+  check_link "$repo_root/claude/rules" "$HOME/.codex/rules"
+
+  for skill_dir in "$repo_root"/shared/skills/*; do
+    [[ -d "$skill_dir" ]] || continue
+    skill_name=$(basename "$skill_dir")
+    check_link "$skill_dir" "$HOME/.agents/skills/$skill_name"
+    check_link "$skill_dir" "$HOME/.claude/skills/$skill_name"
+  done
+
+  check_link "$repo_root/herdr/config.toml" "$HOME/.config/herdr/config.toml"
+
+  firstmate_root="$HOME/.local/share/firstmate"
+  check_link "$repo_root/firstmate/config/backend" "$firstmate_root/config/backend"
+  check_link "$repo_root/firstmate/config/crew-harness" "$firstmate_root/config/crew-harness"
+  check_link "$repo_root/firstmate/config/crew-dispatch.json" "$firstmate_root/config/crew-dispatch.json"
+  check_link "$repo_root/firstmate/launch.sh" "$HOME/.local/bin/firstmate-pi"
+fi
+
+if ((failures)); then
+  printf '\n%d check(s) failed.\n' "$failures" >&2
+  exit 1
+fi
+printf '\nAll checks passed.\n'

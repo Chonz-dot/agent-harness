@@ -1,0 +1,234 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: bin/install (--dry-run | --apply) [--adopt-legacy-claude]
+
+  --dry-run                 Print planned backups and links without writing.
+  --apply                   Apply backups and symbolic links.
+  --adopt-legacy-claude     Permit migration of a clean ~/.claude Git checkout.
+EOF
+}
+
+mode=""
+adopt_legacy_claude=false
+while (($#)); do
+  case "$1" in
+    --dry-run) mode="dry-run" ;;
+    --apply) mode="apply" ;;
+    --adopt-legacy-claude) adopt_legacy_claude=true ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown argument: $1" >&2; usage >&2; exit 2 ;;
+  esac
+  shift
+done
+
+if [[ -z "$mode" ]]; then
+  echo "Choose exactly one of --dry-run or --apply." >&2
+  usage >&2
+  exit 2
+fi
+
+repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
+timestamp=$(date +%Y%m%d-%H%M%S)
+backup_root="$HOME/.config/agent-harness-backups/$timestamp"
+
+announce() {
+  printf '[%s] %s\n' "$mode" "$*"
+}
+
+backup_existing() {
+  local destination=$1
+  local relative=${destination#"$HOME"/}
+  local backup="$backup_root/$relative"
+
+  announce "backup $destination -> $backup"
+  if [[ "$mode" == "apply" ]]; then
+    mkdir -p "$(dirname "$backup")"
+    mv "$destination" "$backup"
+  fi
+}
+
+link_item() {
+  local source=$1
+  local destination=$2
+
+  if [[ ! -e "$source" ]]; then
+    echo "Missing managed source: $source" >&2
+    exit 1
+  fi
+
+  if [[ -L "$destination" ]] && [[ "$(readlink "$destination")" == "$source" ]]; then
+    announce "already linked $destination"
+    return
+  fi
+
+  if [[ -e "$destination" || -L "$destination" ]]; then
+    backup_existing "$destination"
+  fi
+
+  announce "link $destination -> $source"
+  if [[ "$mode" == "apply" ]]; then
+    mkdir -p "$(dirname "$destination")"
+    ln -s "$source" "$destination"
+  fi
+}
+
+install_pi_settings() {
+  local source=$1
+  local destination=$2
+
+  if [[ ! -f "$source" ]]; then
+    echo "Missing Pi settings template: $source" >&2
+    exit 1
+  fi
+
+  # Migrate the old managed symlink (or any unexpected symlink) to a local copy.
+  # Pi persists model/thinking changes, so linking this mutable file dirties Git.
+  if [[ -L "$destination" ]]; then
+    backup_existing "$destination"
+    announce "copy mutable Pi settings $source -> $destination"
+    if [[ "$mode" == "apply" ]]; then
+      mkdir -p "$(dirname "$destination")"
+      cp "$source" "$destination"
+    fi
+    return
+  fi
+
+  if [[ ! -e "$destination" ]]; then
+    announce "copy mutable Pi settings $source -> $destination"
+    if [[ "$mode" == "apply" ]]; then
+      mkdir -p "$(dirname "$destination")"
+      cp "$source" "$destination"
+    fi
+    return
+  fi
+
+  local merged
+  merged=$(mktemp)
+  if ! jq -s '
+    .[0] as $managed
+    | .[1] as $local
+    | reduce [
+        "lastChangelogVersion",
+        "defaultProvider",
+        "defaultModel",
+        "defaultThinkingLevel"
+      ][] as $key
+      ($local * $managed;
+       if ($local | has($key)) then .[$key] = $local[$key] else . end)
+  ' "$source" "$destination" >"$merged"; then
+    rm -f "$merged"
+    echo "Refusing to merge invalid Pi settings: $destination" >&2
+    exit 1
+  fi
+
+  if [[ "$(jq -S -c . "$merged")" == "$(jq -S -c . "$destination")" ]]; then
+    rm -f "$merged"
+    announce "Pi settings managed fields already synced $destination"
+    return
+  fi
+
+  announce "merge stable Pi settings into local file $destination"
+  if [[ "$mode" == "apply" ]]; then
+    backup_existing "$destination"
+    mkdir -p "$(dirname "$destination")"
+    mv "$merged" "$destination"
+  else
+    rm -f "$merged"
+  fi
+}
+
+adopt_claude_checkout() {
+  local git_dir="$HOME/.claude/.git"
+  [[ -e "$git_dir" ]] || return 0
+
+  if [[ "$adopt_legacy_claude" != true ]]; then
+    echo "Legacy ~/.claude Git checkout detected." >&2
+    echo "Review it, then rerun with --adopt-legacy-claude." >&2
+    exit 1
+  fi
+
+  if [[ -n "$(git -C "$HOME/.claude" status --porcelain)" ]]; then
+    echo "Refusing to adopt dirty ~/.claude checkout:" >&2
+    git -C "$HOME/.claude" status --short >&2
+    exit 1
+  fi
+
+  local remote
+  remote=$(git -C "$HOME/.claude" remote get-url origin 2>/dev/null || true)
+  case "$remote" in
+    *agent-harness-config*|*claude-harness-config*) ;;
+    *)
+      echo "Refusing to adopt unexpected ~/.claude remote: $remote" >&2
+      exit 1
+      ;;
+  esac
+
+  backup_existing "$git_dir"
+}
+
+validate_firstmate_checkout() {
+  local firstmate_root="$HOME/.local/share/firstmate"
+  local remote
+
+  if [[ ! -d "$firstmate_root/.git" ]]; then
+    echo "Firstmate checkout not found: $firstmate_root" >&2
+    echo "Clone https://github.com/kunchenguid/firstmate.git there before installing managed links." >&2
+    exit 1
+  fi
+
+  remote=$(git -C "$firstmate_root" remote get-url origin 2>/dev/null || true)
+  case "$remote" in
+    https://github.com/kunchenguid/firstmate|https://github.com/kunchenguid/firstmate.git|git@github.com:kunchenguid/firstmate.git) ;;
+    *)
+      echo "Refusing unexpected Firstmate origin: ${remote:-missing}" >&2
+      exit 1
+      ;;
+  esac
+}
+
+adopt_claude_checkout
+validate_firstmate_checkout
+
+link_item "$repo_root/claude/CLAUDE.md" "$HOME/.claude/CLAUDE.md"
+link_item "$repo_root/claude/settings.json" "$HOME/.claude/settings.json"
+link_item "$repo_root/claude/statusline-command.sh" "$HOME/.claude/statusline-command.sh"
+link_item "$repo_root/claude/rules" "$HOME/.claude/rules"
+link_item "$repo_root/claude/agents" "$HOME/.claude/agents"
+link_item "$repo_root/claude/commands" "$HOME/.claude/commands"
+
+link_item "$repo_root/pi/AGENTS.md" "$HOME/.pi/agent/AGENTS.md"
+install_pi_settings "$repo_root/pi/settings.json" "$HOME/.pi/agent/settings.json"
+link_item "$repo_root/pi/presets.json" "$HOME/.pi/agent/presets.json"
+link_item "$repo_root/pi/prompts" "$HOME/.pi/agent/prompts"
+link_item "$repo_root/pi/extensions/security" "$HOME/.pi/agent/extensions/security"
+link_item "$repo_root/pi/extensions/preset" "$HOME/.pi/agent/extensions/preset"
+link_item "$repo_root/pi/extensions/priority" "$HOME/.pi/agent/extensions/priority"
+
+link_item "$repo_root/codex/AGENTS.md" "$HOME/.codex/AGENTS.md"
+link_item "$repo_root/codex/agents" "$HOME/.codex/agents"
+link_item "$repo_root/claude/rules" "$HOME/.codex/rules"
+
+for skill_dir in "$repo_root"/shared/skills/*; do
+  [[ -d "$skill_dir" ]] || continue
+  skill_name=$(basename "$skill_dir")
+  link_item "$skill_dir" "$HOME/.agents/skills/$skill_name"
+  link_item "$skill_dir" "$HOME/.claude/skills/$skill_name"
+done
+
+link_item "$repo_root/herdr/config.toml" "$HOME/.config/herdr/config.toml"
+
+firstmate_root="$HOME/.local/share/firstmate"
+link_item "$repo_root/firstmate/config/backend" "$firstmate_root/config/backend"
+link_item "$repo_root/firstmate/config/crew-harness" "$firstmate_root/config/crew-harness"
+link_item "$repo_root/firstmate/config/crew-dispatch.json" "$firstmate_root/config/crew-dispatch.json"
+link_item "$repo_root/firstmate/launch.sh" "$HOME/.local/bin/firstmate-pi"
+
+if [[ "$mode" == "apply" ]]; then
+  printf '\nInstalled managed links. Backup: %s\n' "$backup_root"
+  printf 'Herdr integrations and Firstmate source/dependencies remain machine-local.\n'
+else
+  printf '\nDry run only. No files were changed.\n'
+fi

@@ -1,0 +1,8 @@
+{
+  "rules": [],
+  "default": {
+    "harness": "claude",
+    "model": "opus",
+    "effort": "high"
+  }
+}

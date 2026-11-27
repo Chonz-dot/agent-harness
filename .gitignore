@@ -1,0 +1,32 @@
+# OS and editor artifacts
+.DS_Store
+*.swp
+*.swo
+*.bak
+
+# Credentials and local environment
+.env
+.env.*
+*.pem
+*.key
+**/auth.json
+**/credentials.json
+**/.credentials.json
+**/secrets/
+
+# Runtime state
+*.log
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.sock
+**/cache/
+**/sessions/
+**/history.jsonl
+**/source-bundles/
+**/node_modules/
+**/npm/
+
+# Python bytecode
+__pycache__/
+*.pyc

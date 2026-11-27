@@ -1,0 +1,27 @@
+{
+  "general": {
+    "provider": "openai-codex",
+    "model": "gpt-5.6-sol",
+    "thinkingLevel": "high"
+  },
+  "fast": {
+    "provider": "openai-codex",
+    "model": "gpt-5.6-sol",
+    "thinkingLevel": "medium"
+  },
+  "deep": {
+    "provider": "openai-codex",
+    "model": "gpt-5.6-sol",
+    "thinkingLevel": "xhigh"
+  },
+  "research": {
+    "provider": "xai",
+    "model": "grok-4.5",
+    "thinkingLevel": "high"
+  },
+  "finance": {
+    "provider": "openai-codex",
+    "model": "gpt-5.6-terra",
+    "thinkingLevel": "high"
+  }
+}
